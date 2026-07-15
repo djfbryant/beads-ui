@@ -1,0 +1,9 @@
+services:
+  beads-ui:
+    build: .
+    ports:
+      - "4178:4173"
+    environment:
+      BEADS_DIR: /data/beads
+    volumes:
+      - ../beads:/data/beads:ro
