@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readIssuesFromDirectoryHandle } from "./localTracker";
+import { readIssuesFromDirectoryHandle, readIssuesFromSelectedFiles } from "./localTracker";
 
 class FakeFile {
   constructor(private readonly content: string) {}
@@ -73,6 +73,33 @@ describe("readIssuesFromDirectoryHandle", () => {
 
     await expect(readIssuesFromDirectoryHandle(root)).rejects.toThrow(
       'No Beads issues found in "empty". Expected .beads/issues.jsonl or issues.jsonl.',
+    );
+  });
+});
+
+describe("readIssuesFromSelectedFiles", () => {
+  it("reads a nested Beads tracker from a browser folder selection", async () => {
+    const files = [
+      { name: "README.md", webkitRelativePath: "project/README.md", text: async () => "" },
+      {
+        name: "issues.jsonl",
+        webkitRelativePath: "project/.beads/issues.jsonl",
+        text: async () => `${issue("selected")}\n`,
+      },
+    ];
+
+    const result = await readIssuesFromSelectedFiles(files);
+
+    expect(result.dir).toBe("project");
+    expect(result.path).toBe("project/.beads/issues.jsonl");
+    expect(result.issues.map((item) => item.id)).toEqual(["selected"]);
+  });
+
+  it("rejects a folder without a Beads tracker", async () => {
+    const files = [{ name: "README.md", webkitRelativePath: "project/README.md", text: async () => "" }];
+
+    await expect(readIssuesFromSelectedFiles(files)).rejects.toThrow(
+      "No Beads issues found in the selected folder",
     );
   });
 });

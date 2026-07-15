@@ -930,7 +930,8 @@ const emptyFilter: FilterState = {
 };
 
 export default function App() {
-  const { issues, dir, path, error, loading, live, source, canSelectLocalFolder, selectLocalFolder, useServerFolder, refresh } = useIssues();
+  const { issues, dir, path, error, loading, live, source, canSelectLocalFolder, usesNativeDirectoryPicker, selectLocalFolder, selectLocalFiles, useServerFolder, refresh } = useIssues();
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const { overrides, setOverride, clearOverride } = useTypeOverrides();
   const [selected, setSelected] = useState<Issue | null>(null);
   const [page, setPage] = useState<Page>("list");
@@ -1012,13 +1013,28 @@ export default function App() {
             ) : null}
             <button
               type="button"
-              onClick={() => void selectLocalFolder()}
+              onClick={() => {
+                if (usesNativeDirectoryPicker) void selectLocalFolder();
+                else folderInputRef.current?.click();
+              }}
               disabled={!canSelectLocalFolder}
               className="inline-flex items-center gap-2 rounded-full bg-accent px-5 py-2.5 text-sm font-semibold text-surface transition-opacity duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FolderOpen size={15} />
               Choose folder
             </button>
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              aria-hidden="true"
+              {...({ webkitdirectory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
+              onChange={(event) => {
+                if (event.target.files) void selectLocalFiles(event.target.files);
+                event.target.value = "";
+              }}
+            />
           </div>
         </header>
 

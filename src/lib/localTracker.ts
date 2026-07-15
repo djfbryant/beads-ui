@@ -4,6 +4,11 @@ interface FileLike {
   text(): Promise<string>;
 }
 
+export interface SelectedFileLike extends FileLike {
+  name: string;
+  webkitRelativePath?: string;
+}
+
 interface FileHandleLike {
   getFile(): Promise<FileLike>;
 }
@@ -61,6 +66,29 @@ export async function readIssuesFromDirectoryHandle(root: DirectoryHandleLike): 
   }
 
   throw new Error(`No Beads issues found in "${root.name}". Expected .beads/issues.jsonl or issues.jsonl.`);
+}
+
+export async function readIssuesFromSelectedFiles(files: Iterable<SelectedFileLike>): Promise<LocalReadResult> {
+  const selected = Array.from(files);
+  const issuesFile = selected.find((file) => {
+    const path = file.webkitRelativePath || file.name;
+    return path.endsWith("/.beads/issues.jsonl");
+  }) ?? selected.find((file) => {
+    const path = file.webkitRelativePath || file.name;
+    return path === "issues.jsonl" || /^[^/]+\/issues\.jsonl$/.test(path);
+  });
+
+  if (!issuesFile) {
+    throw new Error("No Beads issues found in the selected folder. Expected .beads/issues.jsonl or issues.jsonl.");
+  }
+
+  const relativePath = issuesFile.webkitRelativePath || issuesFile.name;
+  const dir = relativePath.includes("/") ? relativePath.split("/")[0] : "Selected folder";
+  return {
+    dir,
+    path: relativePath,
+    issues: sortIssues(parseIssuesJsonl(await issuesFile.text())),
+  };
 }
 
 const dbName = "beads-ui";
