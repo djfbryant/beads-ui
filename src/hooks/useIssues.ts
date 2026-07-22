@@ -5,8 +5,10 @@ import {
   ensureReadPermission,
   loadDirectoryHandle,
   readIssuesFromDirectoryHandle,
+  readIssuesFromSelectedFiles,
   saveDirectoryHandle,
   type DirectoryHandleLike,
+  type SelectedFileLike,
 } from "../lib/localTracker";
 import { LOCAL_ISSUES_REFRESH_MS, SERVER_ISSUES_FALLBACK_REFRESH_MS } from "./refreshPolicy";
 
@@ -29,7 +31,9 @@ export interface IssuesState {
   live: boolean;
   source: "server" | "local";
   canSelectLocalFolder: boolean;
+  usesNativeDirectoryPicker: boolean;
   selectLocalFolder: () => Promise<void>;
+  selectLocalFiles: (files: Iterable<SelectedFileLike>) => Promise<void>;
   useServerFolder: () => void;
   /** Refetches issues from the current source without changing folders. */
   refresh: () => Promise<void>;
@@ -58,7 +62,11 @@ interface LocalUnavailableSource {
   kind: "local-unavailable";
 }
 
-type IssueSource = RestoringSource | ServerSource | LocalSource | LocalUnavailableSource;
+interface LocalSnapshotSource {
+  kind: "local-snapshot";
+}
+
+type IssueSource = RestoringSource | ServerSource | LocalSource | LocalUnavailableSource | LocalSnapshotSource;
 
 /**
  * Loads issues from the dev-server API and keeps them in sync in realtime:
@@ -80,8 +88,10 @@ export function useIssues(): IssuesState {
     refreshing: false,
     live: false,
     source: "server",
-    canSelectLocalFolder: typeof window.showDirectoryPicker === "function",
+    canSelectLocalFolder: true,
+    usesNativeDirectoryPicker: typeof window.showDirectoryPicker === "function",
     selectLocalFolder: async () => undefined,
+    selectLocalFiles: async () => undefined,
     useServerFolder: () => undefined,
     refresh: async () => undefined,
   });
@@ -206,6 +216,26 @@ export function useIssues(): IssuesState {
     }
   }, [refreshLocal]);
 
+  const selectLocalFiles = useCallback(async (files: Iterable<SelectedFileLike>) => {
+    try {
+      const data = await readIssuesFromSelectedFiles(files);
+      await clearDirectoryHandle();
+      setSource({ kind: "local-snapshot" });
+      setState((s) => ({
+        ...s,
+        issues: data.issues,
+        dir: data.dir,
+        path: data.path,
+        error: null,
+        loading: false,
+        live: false,
+        source: "local",
+      }));
+    } catch (err) {
+      setState((s) => ({ ...s, error: (err as Error).message, loading: false }));
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     setState((s) => ({ ...s, refreshing: true }));
     try {
@@ -303,9 +333,11 @@ export function useIssues(): IssuesState {
 
   return {
     ...state,
-    source: source.kind === "local" || source.kind === "local-unavailable" ? "local" : "server",
-    canSelectLocalFolder: typeof window.showDirectoryPicker === "function",
+    source: source.kind === "local" || source.kind === "local-unavailable" || source.kind === "local-snapshot" ? "local" : "server",
+    canSelectLocalFolder: true,
+    usesNativeDirectoryPicker: typeof window.showDirectoryPicker === "function",
     selectLocalFolder,
+    selectLocalFiles,
     useServerFolder,
     refresh,
   };

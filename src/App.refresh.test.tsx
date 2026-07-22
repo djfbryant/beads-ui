@@ -29,7 +29,9 @@ function stateFor(issue: Issue): IssuesState {
     live: true,
     source: "server",
     canSelectLocalFolder: false,
+    usesNativeDirectoryPicker: false,
     selectLocalFolder: vi.fn(),
+    selectLocalFiles: vi.fn(),
     useServerFolder: vi.fn(),
     refresh: vi.fn(),
   };
