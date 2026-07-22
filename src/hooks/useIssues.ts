@@ -23,6 +23,8 @@ export interface IssuesState {
   path: string | null;
   error: string | null;
   loading: boolean;
+  /** True while a user-requested refresh is fetching the latest snapshot. */
+  refreshing: boolean;
   /** True once the SSE connection is live (realtime updates flowing). */
   live: boolean;
   source: "server" | "local";
@@ -65,6 +67,9 @@ type IssueSource = RestoringSource | ServerSource | LocalSource | LocalUnavailab
  */
 export function useIssues(): IssuesState {
   const serverRefreshInFlight = useRef<Promise<void> | null>(null);
+  const serverRefreshQueued = useRef(false);
+  const serverEtag = useRef<string | null>(null);
+  const sourceGeneration = useRef(0);
   const [source, setSource] = useState<IssueSource>({ kind: "restoring" });
   const [state, setState] = useState<IssuesState>({
     issues: [],
@@ -72,6 +77,7 @@ export function useIssues(): IssuesState {
     path: null,
     error: null,
     loading: true,
+    refreshing: false,
     live: false,
     source: "server",
     canSelectLocalFolder: typeof window.showDirectoryPicker === "function",
@@ -80,24 +86,43 @@ export function useIssues(): IssuesState {
     refresh: async () => undefined,
   });
 
-  const refreshServer = useCallback(async () => {
+  const fetchServerSnapshot = useCallback(async () => {
+    const generation = sourceGeneration.current;
+    try {
+      const headers = serverEtag.current ? { "If-None-Match": serverEtag.current } : undefined;
+      const res = await fetch("/api/issues", { cache: "no-store", headers });
+      if (generation !== sourceGeneration.current) return;
+      if (res.status === 304) return;
+      const data = (await res.json()) as IssuesResponse;
+      if (generation !== sourceGeneration.current) return;
+      const nextEtag = res.headers.get("ETag");
+      if (nextEtag) serverEtag.current = nextEtag;
+      setState((s) => ({
+        ...s,
+        issues: data.issues ?? [],
+        dir: data.dir,
+        path: data.path ?? null,
+        error: data.error ?? null,
+        loading: false,
+        source: "server",
+      }));
+    } catch (err) {
+      if (generation !== sourceGeneration.current) return;
+      setState((s) => ({ ...s, error: String(err), loading: false }));
+    }
+  }, []);
+
+  const refreshServer = useCallback((queueIfBusy = false) => {
+    if (serverRefreshInFlight.current && !queueIfBusy) return serverRefreshInFlight.current;
+    serverRefreshQueued.current = true;
     if (serverRefreshInFlight.current) return serverRefreshInFlight.current;
 
     const request = (async () => {
       try {
-        const res = await fetch("/api/issues", { cache: "no-store" });
-        const data = (await res.json()) as IssuesResponse;
-        setState((s) => ({
-          ...s,
-          issues: data.issues ?? [],
-          dir: data.dir,
-          path: data.path ?? null,
-          error: data.error ?? null,
-          loading: false,
-          source: "server",
-        }));
-      } catch (err) {
-        setState((s) => ({ ...s, error: String(err), loading: false }));
+        while (serverRefreshQueued.current) {
+          serverRefreshQueued.current = false;
+          await fetchServerSnapshot();
+        }
       } finally {
         serverRefreshInFlight.current = null;
       }
@@ -105,22 +130,38 @@ export function useIssues(): IssuesState {
 
     serverRefreshInFlight.current = request;
     return request;
-  }, []);
+  }, [fetchServerSnapshot]);
 
-  const refreshLocal = useCallback(async (handle: DirectoryHandleLike) => {
+  const refreshLocal = useCallback(async (handle: DirectoryHandleLike, force = false) => {
+    const generation = sourceGeneration.current;
     try {
-      const data = await readIssuesFromDirectoryHandle(handle);
-      setState((s) => ({
-        ...s,
-        issues: data.issues,
-        dir: data.dir,
-        path: data.path,
-        error: null,
-        loading: false,
-        live: true,
-        source: "local",
-      }));
+      const data = await readIssuesFromDirectoryHandle(handle, { force });
+      if (generation !== sourceGeneration.current) return;
+      setState((s) => {
+        if (
+          s.issues === data.issues &&
+          s.dir === data.dir &&
+          s.path === data.path &&
+          s.error === null &&
+          !s.loading &&
+          s.live &&
+          s.source === "local"
+        ) {
+          return s;
+        }
+        return {
+          ...s,
+          issues: data.issues,
+          dir: data.dir,
+          path: data.path,
+          error: null,
+          loading: false,
+          live: true,
+          source: "local",
+        };
+      });
     } catch (err) {
+      if (generation !== sourceGeneration.current) return;
       setState((s) => ({
         ...s,
         issues: [],
@@ -147,6 +188,7 @@ export function useIssues(): IssuesState {
     try {
       const handle = await window.showDirectoryPicker();
       await saveDirectoryHandle(handle);
+      sourceGeneration.current += 1;
       setState((s) => ({
         ...s,
         loading: true,
@@ -165,12 +207,18 @@ export function useIssues(): IssuesState {
   }, [refreshLocal]);
 
   const refresh = useCallback(async () => {
-    if (source.kind === "local") return refreshLocal(source.handle);
-    if (source.kind === "server") return refreshServer();
+    setState((s) => ({ ...s, refreshing: true }));
+    try {
+      if (source.kind === "local") return await refreshLocal(source.handle, true);
+      if (source.kind === "server") return await refreshServer(true);
+    } finally {
+      setState((s) => ({ ...s, refreshing: false }));
+    }
   }, [source, refreshLocal, refreshServer]);
 
   const useServerFolder = useCallback(() => {
     void clearDirectoryHandle();
+    sourceGeneration.current += 1;
     setState((s) => ({ ...s, loading: true, error: null, source: "server", live: false }));
     setSource({ kind: "server" });
   }, []);
@@ -193,6 +241,7 @@ export function useIssues(): IssuesState {
         if (cancelled) return;
 
         if (!hasPermission) {
+          sourceGeneration.current += 1;
           setState((s) => ({
             ...s,
             error: `Permission is needed to reopen "${handle.name}". Choose the folder again to continue.`,
@@ -206,6 +255,7 @@ export function useIssues(): IssuesState {
           return;
         }
 
+        sourceGeneration.current += 1;
         setSource({ kind: "local", handle });
       } catch {
         if (!cancelled) setSource({ kind: "server" });
@@ -220,14 +270,14 @@ export function useIssues(): IssuesState {
   useEffect(() => {
     if (source.kind !== "server") return undefined;
 
-    void refreshServer();
+    void refreshServer(true);
     const eventSource = new EventSource("/api/stream");
     eventSource.addEventListener("connected", () => setState((s) => ({ ...s, live: true })));
-    eventSource.addEventListener("update", () => void refreshServer());
+    eventSource.addEventListener("update", () => void refreshServer(true));
     eventSource.onerror = () => setState((s) => ({ ...s, live: false }));
     const interval = window.setInterval(() => void refreshServer(), SERVER_ISSUES_FALLBACK_REFRESH_MS);
 
-    const onFocus = () => void refreshServer();
+    const onFocus = () => void refreshServer(true);
     window.addEventListener("focus", onFocus);
 
     return () => {

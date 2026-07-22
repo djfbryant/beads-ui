@@ -2,6 +2,8 @@ import { parseIssuesJsonl, sortIssues, type Issue } from "./issues";
 
 interface FileLike {
   text(): Promise<string>;
+  lastModified?: number;
+  size?: number;
 }
 
 interface FileHandleLike {
@@ -20,6 +22,22 @@ export interface LocalReadResult {
   dir: string;
   path: string;
   issues: Issue[];
+  revision: string;
+}
+
+interface ReadOptions {
+  force?: boolean;
+}
+
+const readCache = new WeakMap<object, LocalReadResult>();
+
+function textRevision(text: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `text:${text.length}:${hash >>> 0}`;
 }
 
 function isNotFound(error: unknown): boolean {
@@ -29,6 +47,7 @@ function isNotFound(error: unknown): boolean {
 async function tryReadIssuesFile(
   root: DirectoryHandleLike,
   segments: string[],
+  options: ReadOptions,
 ): Promise<LocalReadResult | null> {
   try {
     let dir = root;
@@ -37,26 +56,46 @@ async function tryReadIssuesFile(
     }
 
     const fileHandle = await dir.getFileHandle(segments[segments.length - 1]);
-    const text = await (await fileHandle.getFile()).text();
-    return {
+    const file = await fileHandle.getFile();
+    const path = [root.name, ...segments].join("/");
+    const metadataRevision =
+      typeof file.lastModified === "number" && typeof file.size === "number"
+        ? `file:${file.lastModified}:${file.size}`
+        : null;
+    const cached = readCache.get(root);
+    if (!options.force && metadataRevision && cached?.path === path && cached.revision === metadataRevision) {
+      return cached;
+    }
+
+    const text = await file.text();
+    const revision = metadataRevision ?? textRevision(text);
+    if (!options.force && cached?.path === path && cached.revision === revision) return cached;
+
+    const result = {
       dir: root.name,
-      path: [root.name, ...segments].join("/"),
+      path,
       issues: sortIssues(parseIssuesJsonl(text)),
+      revision,
     };
+    readCache.set(root, result);
+    return result;
   } catch (error) {
     if (isNotFound(error)) return null;
     throw error;
   }
 }
 
-export async function readIssuesFromDirectoryHandle(root: DirectoryHandleLike): Promise<LocalReadResult> {
+export async function readIssuesFromDirectoryHandle(
+  root: DirectoryHandleLike,
+  options: ReadOptions = {},
+): Promise<LocalReadResult> {
   const candidates = [
     [".beads", "issues.jsonl"],
     ["issues.jsonl"],
   ];
 
   for (const candidate of candidates) {
-    const result = await tryReadIssuesFile(root, candidate);
+    const result = await tryReadIssuesFile(root, candidate, options);
     if (result) return result;
   }
 

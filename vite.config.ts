@@ -27,9 +27,17 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
  *   GET /api/stream  -> Server-Sent Events; emits "update" when the file changes
  */
 function configureBeadsApi(server: ViteDevServer | PreviewServer): void {
-  server.middlewares.use("/api/issues", (_req, res) => {
+  server.middlewares.use("/api/issues", (req, res) => {
     try {
-      const { path, issues } = readIssuesFromDir(BEADS_DIR);
+      const { path, issues, revision } = readIssuesFromDir(BEADS_DIR);
+      const etag = `"${revision}"`;
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("ETag", etag);
+      if (req.headers["if-none-match"] === etag) {
+        res.statusCode = 304;
+        res.end();
+        return;
+      }
       sendJson(res, 200, { dir: BEADS_DIR, path, issues });
     } catch (err) {
       sendJson(res, 200, { dir: BEADS_DIR, error: (err as Error).message });

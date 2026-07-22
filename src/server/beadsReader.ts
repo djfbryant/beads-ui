@@ -3,7 +3,7 @@
  * The pure `resolveJsonlPath` is unit-tested; `readIssuesFromDir` wires it to
  * the filesystem for the Vite dev-server plugin.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseIssuesJsonl, sortIssues, type Issue } from "../lib/issues";
 
@@ -29,7 +29,15 @@ export function resolveJsonlPath(
 export interface ReadResult {
   path: string;
   issues: Issue[];
+  revision: string;
 }
+
+interface CacheEntry {
+  revision: string;
+  result: ReadResult;
+}
+
+const cache = new Map<string, CacheEntry>();
 
 /** Locate and read the tracker's issues, sorted for display. */
 export function readIssuesFromDir(dir: string): ReadResult {
@@ -39,6 +47,14 @@ export function readIssuesFromDir(dir: string): ReadResult {
       `No issues.jsonl found under "${dir}". Expected ${candidates(dir).join(" or ")}.`,
     );
   }
+
+  const stats = statSync(path, { bigint: true });
+  const revision = `${stats.mtimeNs}:${stats.size}`;
+  const cached = cache.get(path);
+  if (cached?.revision === revision) return cached.result;
+
   const issues = sortIssues(parseIssuesJsonl(readFileSync(path, "utf8")));
-  return { path, issues };
+  const result = { path, issues, revision };
+  cache.set(path, { revision, result });
+  return result;
 }

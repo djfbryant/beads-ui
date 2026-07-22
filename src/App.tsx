@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import {
   AlertCircle,
   ArrowDownUp,
@@ -18,28 +18,8 @@ import {
   User,
   X,
 } from "lucide-react";
-import {
-  Background,
-  Controls,
-  getStraightPath,
-  Handle,
-  MarkerType,
-  MiniMap,
-  Position,
-  ReactFlow,
-  ReactFlowProvider,
-  useInternalNode,
-  useReactFlow,
-  type Edge as FlowEdge,
-  type EdgeProps,
-  type InternalNode,
-  type Node as FlowNode,
-  type NodeProps,
-} from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
 import { useIssues } from "./hooks/useIssues";
 import { useTypeOverrides } from "./hooks/useTypeOverrides";
-import { buildDependencyGraph, chooseCenterId, type GraphNode } from "./lib/dependencyGraph";
 import {
   applySort,
   buildRelations,
@@ -52,6 +32,9 @@ import {
   type SortKey,
 } from "./lib/derive";
 import type { Issue } from "./lib/issues";
+
+const GraphView = lazy(() => import("./components/GraphView"));
+const MarkdownContent = lazy(() => import("./components/MarkdownContent"));
 
 function cx(...classes: Array<string | false | null | undefined>): string {
   return classes.filter(Boolean).join(" ");
@@ -364,284 +347,17 @@ function Toolbar({
 }
 
 // ---------------------------------------------------------------------------
-// Graph view (retoned to the system palette)
-// ---------------------------------------------------------------------------
-
-const graphNodeWidth = 300;
-const graphNodeHeight = 108;
-const idCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-
-type IssueNodeData = {
-  graphNode: GraphNode;
-  isCenter: boolean;
-  onIssueSelect: (issue: Issue) => void;
-};
-
-type IssueFlowNode = FlowNode<IssueNodeData, "issue">;
-
-function graphNodeTone(status?: string): string {
-  if (status === "closed") return "border-hairline bg-surface text-muted";
-  return "border-accent/40 bg-accent/[0.06] text-ink";
-}
-
-const IssueGraphNode = memo(function IssueGraphNode({ data }: NodeProps<IssueFlowNode>) {
-  const { graphNode, isCenter, onIssueSelect } = data;
-  const isClickable = Boolean(graphNode.issue);
-
-  return (
-    <button
-      type="button"
-      disabled={!isClickable}
-      onClick={() => {
-        if (graphNode.issue) onIssueSelect(graphNode.issue);
-      }}
-      className={cx(
-        "relative block min-h-[108px] w-[300px] rounded-bento px-4 py-3 text-left",
-        isCenter ? "border-2 border-accent bg-accent/[0.08] text-ink ring-4 ring-accent/15" : cx("border", graphNodeTone(graphNode.status)),
-        isClickable ? "cursor-pointer hover:border-accent" : "cursor-default opacity-70",
-      )}
-    >
-      <Handle type="target" position={Position.Top} className="opacity-0" />
-      <div className="flex items-center gap-1.5">
-        {isCenter ? <span className="eyebrow">Root</span> : null}
-        <span className="truncate font-mono text-xs font-medium text-muted">{graphNode.id}</span>
-      </div>
-      <div className="mt-2 line-clamp-3 text-sm font-semibold leading-5">{graphNode.title}</div>
-      <Handle type="source" position={Position.Bottom} className="opacity-0" />
-    </button>
-  );
-});
-
-const nodeTypes = { issue: IssueGraphNode };
-
-function borderPoint(node: InternalNode, other: InternalNode): { x: number; y: number } {
-  const w = (node.measured.width ?? graphNodeWidth) / 2;
-  const h = (node.measured.height ?? graphNodeHeight) / 2;
-  const cx2 = node.internals.positionAbsolute.x + w;
-  const cy2 = node.internals.positionAbsolute.y + h;
-  const cx1 = other.internals.positionAbsolute.x + (other.measured.width ?? graphNodeWidth) / 2;
-  const cy1 = other.internals.positionAbsolute.y + (other.measured.height ?? graphNodeHeight) / 2;
-
-  const dx = cx1 - cx2;
-  const dy = cy1 - cy2;
-  if (dx === 0 && dy === 0) return { x: cx2, y: cy2 };
-
-  const scale = 1 / Math.max(Math.abs(dx) / w, Math.abs(dy) / h);
-  return { x: cx2 + dx * scale, y: cy2 + dy * scale };
-}
-
-const FloatingEdge = memo(function FloatingEdge({ source, target, markerEnd, style }: EdgeProps) {
-  const sourceNode = useInternalNode(source);
-  const targetNode = useInternalNode(target);
-  if (!sourceNode || !targetNode) return null;
-
-  const start = borderPoint(sourceNode, targetNode);
-  const end = borderPoint(targetNode, sourceNode);
-  const [path] = getStraightPath({ sourceX: start.x, sourceY: start.y, targetX: end.x, targetY: end.y });
-
-  return <path d={path} fill="none" markerEnd={markerEnd} style={style} className="react-flow__edge-path" />;
-});
-
-const edgeTypes = { floating: FloatingEdge };
-
-function layoutFlowGraph(
-  graphNodes: GraphNode[],
-  graphEdges: ReturnType<typeof buildDependencyGraph>["edges"],
-  centerId: string | undefined,
-  onIssueSelect: (issue: Issue) => void,
-) {
-  const sortedNodes = [...graphNodes].sort((a, b) => idCollator.compare(a.id, b.id));
-  const selectedCenterId = centerId && graphNodes.some((node) => node.id === centerId) ? centerId : sortedNodes[0]?.id;
-  const outgoing = new Map<string, string[]>();
-  for (const node of graphNodes) outgoing.set(node.id, []);
-  for (const edge of graphEdges) outgoing.get(edge.from)?.push(edge.to);
-  for (const targets of outgoing.values()) targets.sort(idCollator.compare);
-
-  const distance = new Map<string, number>();
-  if (selectedCenterId) {
-    distance.set(selectedCenterId, 0);
-    const queue = [selectedCenterId];
-    while (queue.length > 0) {
-      const nodeId = queue.shift();
-      if (!nodeId) break;
-      const nextDistance = (distance.get(nodeId) ?? 0) + 1;
-      for (const targetId of outgoing.get(nodeId) ?? []) {
-        if (distance.has(targetId)) continue;
-        distance.set(targetId, nextDistance);
-        queue.push(targetId);
-      }
-    }
-  }
-
-  const rings = new Map<number, GraphNode[]>();
-  const unreached = sortedNodes.filter((node) => !distance.has(node.id));
-  for (const node of sortedNodes) {
-    const ring = distance.get(node.id);
-    if (ring === undefined) continue;
-    rings.set(ring, [...(rings.get(ring) ?? []), node]);
-  }
-  if (unreached.length > 0) {
-    const outerRing = Math.max(1, ...rings.keys()) + 1;
-    rings.set(outerRing, unreached);
-  }
-
-  const ringGap = 390;
-  const center = { x: 0, y: 0 };
-  const positionById = new Map<string, { x: number; y: number }>();
-  for (const [ring, ringNodes] of [...rings.entries()].sort(([a], [b]) => a - b)) {
-    ringNodes.sort((a, b) => idCollator.compare(a.id, b.id));
-    if (ring === 0) {
-      for (const node of ringNodes) positionById.set(node.id, center);
-      continue;
-    }
-
-    const radius = ring * ringGap;
-    const angleStep = (Math.PI * 2) / ringNodes.length;
-    const startAngle = -Math.PI / 2;
-    ringNodes.forEach((node, index) => {
-      const angle = startAngle + index * angleStep;
-      positionById.set(node.id, { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
-    });
-  }
-
-  const nodes: IssueFlowNode[] = graphNodes.map((graphNode) => {
-    const position = positionById.get(graphNode.id) ?? center;
-    return {
-      id: graphNode.id,
-      type: "issue",
-      data: { graphNode, isCenter: graphNode.id === selectedCenterId, onIssueSelect },
-      position: { x: position.x - graphNodeWidth / 2, y: position.y - graphNodeHeight / 2 },
-      sourcePosition: Position.Bottom,
-      targetPosition: Position.Top,
-    };
-  });
-
-  const edges: FlowEdge[] = graphEdges.map((edge) => ({
-    id: edge.id,
-    source: edge.from,
-    target: edge.to,
-    type: "floating",
-    markerEnd: {
-      type: MarkerType.ArrowClosed,
-      color: edge.blocking ? "#3552d4" : "#6b6f78",
-      width: 26,
-      height: 26,
-    },
-    style: {
-      stroke: edge.blocking ? "#3552d4" : "#6b6f78",
-      strokeWidth: edge.blocking ? 2 : 1.5,
-      strokeOpacity: edge.blocking ? 0.65 : 0.4,
-    },
-  }));
-
-  return { nodes, edges };
-}
-
-function FlowGraph({ nodes, edges, centerNodeId }: { nodes: IssueFlowNode[]; edges: FlowEdge[]; centerNodeId?: string }) {
-  const { fitView } = useReactFlow();
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const [hostSize, setHostSize] = useState({ width: 0, height: 0 });
-  const fittedKeyRef = useRef<string | null>(null);
-
-  useLayoutEffect(() => {
-    if (!hostRef.current) return undefined;
-    const updateSize = () => {
-      const rect = hostRef.current?.getBoundingClientRect();
-      setHostSize({ width: Math.round(rect?.width ?? 0), height: Math.round(rect?.height ?? 0) });
-    };
-    updateSize();
-    const observer = new ResizeObserver(updateSize);
-    observer.observe(hostRef.current);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (hostSize.width === 0 || hostSize.height === 0) return undefined;
-    const fitKey = `${centerNodeId ?? ""}@${hostSize.width}x${hostSize.height}`;
-    if (fittedKeyRef.current === fitKey) return undefined;
-    const frame = window.requestAnimationFrame(() => {
-      void fitView({ padding: 0.12, duration: 0, minZoom: 0.05, maxZoom: 1 });
-      fittedKeyRef.current = fitKey;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [centerNodeId, fitView, hostSize]);
-
-  return (
-    <div ref={hostRef} className="min-h-0 flex-1">
-      {hostSize.width > 0 && hostSize.height > 0 ? (
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          fitView
-          fitViewOptions={{ padding: 0.12, minZoom: 0.05, maxZoom: 1 }}
-          minZoom={0.05}
-          maxZoom={2.5}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          elementsSelectable={false}
-          proOptions={{ hideAttribution: true }}
-          style={{ width: hostSize.width, height: hostSize.height, background: "transparent" }}
-        >
-          <Background color="#dcdad4" gap={24} />
-          <Controls showInteractive={false} position="bottom-left" />
-          <MiniMap pannable zoomable position="bottom-right" nodeColor="#dcdad4" maskColor="rgba(244, 243, 239, 0.72)" className="hidden sm:block" />
-        </ReactFlow>
-      ) : null}
-    </div>
-  );
-}
-
-function GraphView({ issues, onIssueSelect }: { issues: Issue[]; onIssueSelect: (issue: Issue) => void }) {
-  const graph = useMemo(() => buildDependencyGraph(issues), [issues]);
-  const centerId = useMemo(() => chooseCenterId(graph), [graph]);
-  const layout = useMemo(() => layoutFlowGraph(graph.nodes, graph.edges, centerId, onIssueSelect), [graph, centerId, onIssueSelect]);
-  const issueCountWithRelation = graph.nodes.filter((node) =>
-    graph.edges.some((edge) => edge.from === node.id || edge.to === node.id),
-  ).length;
-
-  if (graph.edges.length === 0) {
-    return <Cell span={12} className="text-sm text-muted">No dependency edges are present in this tracker export yet.</Cell>;
-  }
-
-  return (
-    <section className="flex h-[calc(100dvh-300px)] min-h-[420px] max-h-[760px] flex-1 flex-col overflow-hidden rounded-bento border border-hairline">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-5 py-3 text-sm">
-        <div className="text-muted">
-          {graph.edges.length} relationships across {issueCountWithRelation} items
-        </div>
-        <div className="flex flex-wrap items-center gap-4 text-xs text-muted">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full border-2 border-accent" /> root
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-0.5 w-5 bg-accent" /> blocks
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-0.5 w-5 bg-muted" /> related
-          </span>
-        </div>
-      </div>
-      <div className="flex min-h-0 flex-1">
-        <ReactFlowProvider>
-          <FlowGraph nodes={layout.nodes} edges={layout.edges} centerNodeId={centerId} />
-        </ReactFlowProvider>
-      </div>
-    </section>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Detail modal
 // ---------------------------------------------------------------------------
 
 function DetailSection({ title, children }: { title: string; children?: string }) {
   if (!children?.trim()) return null;
   return (
-    <section className="space-y-2">
+    <section className="space-y-3 rounded-xl border border-hairline/80 bg-white/25 p-4 sm:p-5">
       <h3 className="eyebrow">{title}</h3>
-      <p className="max-w-[68ch] whitespace-pre-wrap text-sm leading-6 text-ink/90">{children}</p>
+      <Suspense fallback={<p className="whitespace-pre-wrap text-sm leading-6 text-ink/90">{children}</p>}>
+        <MarkdownContent>{children}</MarkdownContent>
+      </Suspense>
     </section>
   );
 }
@@ -728,7 +444,7 @@ function IssueModal({
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center bg-ink/35 p-4" onClick={onClose}>
       <article
-        className="max-h-[90vh] w-full max-w-3xl overflow-hidden rounded-bento border border-hairline bg-surface shadow-2xl"
+        className="max-h-[90vh] w-full max-w-4xl overflow-hidden rounded-bento border border-hairline bg-surface shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex items-start justify-between gap-4 border-b border-hairline p-6">
@@ -795,7 +511,11 @@ function IssueModal({
                       <span className="font-medium text-ink">{comment.author ?? "unknown"}</span>
                       <span>{formatRelative(comment.created_at)}</span>
                     </div>
-                    <p className="whitespace-pre-wrap text-sm leading-6 text-ink/90">{comment.text}</p>
+                    {comment.text ? (
+                      <Suspense fallback={<p className="whitespace-pre-wrap text-sm leading-6 text-ink/90">{comment.text}</p>}>
+                        <MarkdownContent compact>{comment.text}</MarkdownContent>
+                      </Suspense>
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -930,15 +650,17 @@ const emptyFilter: FilterState = {
 };
 
 export default function App() {
-  const { issues, dir, path, error, loading, live, source, canSelectLocalFolder, selectLocalFolder, useServerFolder, refresh } = useIssues();
+  const { issues, dir, path, error, loading, refreshing, live, source, canSelectLocalFolder, selectLocalFolder, useServerFolder, refresh } = useIssues();
   const { overrides, setOverride, clearOverride } = useTypeOverrides();
-  const [selected, setSelected] = useState<Issue | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [page, setPage] = useState<Page>("list");
   const [showClosed, setShowClosed] = useState(false);
   const [filter, setFilter] = useState<FilterState>(emptyFilter);
   const [sort, setSort] = useState<SortKey>("smart");
+  const selectIssue = useCallback((issue: Issue) => setSelectedId(issue.id), []);
 
   const byId = useMemo(() => new Map(issues.map((i) => [i.id, i])), [issues]);
+  const selected = selectedId ? byId.get(selectedId) ?? null : null;
   const relations = useMemo(() => buildRelations(issues), [issues]);
 
   const regularIssues = useMemo(() => issues.filter((i) => !isDoc(i, overrides)), [issues, overrides]);
@@ -993,11 +715,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => void refresh()}
-              className="grid h-8 w-8 place-items-center rounded-full border border-hairline text-muted hover:text-ink"
-              aria-label="Refresh issues"
-              title="Refresh issues"
+              disabled={loading || refreshing}
+              className="grid h-8 w-8 place-items-center rounded-full border border-hairline text-muted hover:text-ink disabled:cursor-wait disabled:opacity-60"
+              aria-label={refreshing ? "Refreshing issues" : "Refresh issues"}
+              title={refreshing ? "Refreshing issues" : "Refresh issues"}
             >
-              <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
+              <RefreshCw size={14} className={loading || refreshing ? "animate-spin" : undefined} />
             </button>
             {source === "local" ? (
               <button
@@ -1090,12 +813,21 @@ export default function App() {
                 {regularIssues.length > 0 ? "No issues match the current filters." : "No issues found."}
               </div>
             ) : (
-              <IssueTable issues={visibleIssues} byId={byId} relations={relations} onSelect={setSelected} />
+              <IssueTable issues={visibleIssues} byId={byId} relations={relations} onSelect={selectIssue} />
             )}
           </>
         ) : page === "graph" ? (
           !loading && regularIssues.length > 0 ? (
-            <GraphView issues={regularIssues} onIssueSelect={setSelected} />
+            <Suspense
+              fallback={
+                <div className="flex items-center gap-2 rounded-bento border border-hairline p-6 text-sm text-muted">
+                  <LoaderCircle size={18} className="animate-spin" />
+                  Loading graph
+                </div>
+              }
+            >
+              <GraphView issues={regularIssues} onIssueSelect={selectIssue} />
+            </Suspense>
           ) : (
             <div className="rounded-bento border border-hairline p-6 text-sm text-muted">No issues to graph.</div>
           )
@@ -1128,11 +860,11 @@ export default function App() {
                   {docIssues.map((issue) => (
                     <tr
                       key={issue.id}
-                      onClick={() => setSelected(issue)}
+                      onClick={() => setSelectedId(issue.id)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
-                          setSelected(issue);
+                          setSelectedId(issue.id);
                         }
                       }}
                       tabIndex={0}
@@ -1164,20 +896,19 @@ export default function App() {
           byId={byId}
           localOverride={overrides[selected.id]}
           onSelectId={(id) => {
-            const next = byId.get(id);
-            if (next) setSelected(next);
+            if (byId.has(id)) setSelectedId(id);
           }}
           onClassify={(type) => {
             setOverride(selected.id, type);
-            setSelected(null);
+            setSelectedId(null);
             setPage("docs");
           }}
           onRemoveClassification={() => {
             clearOverride(selected.id);
-            setSelected(null);
+            setSelectedId(null);
             setPage("list");
           }}
-          onClose={() => setSelected(null)}
+          onClose={() => setSelectedId(null)}
         />
       ) : null}
     </main>

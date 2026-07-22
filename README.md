@@ -8,7 +8,7 @@ A read-only TypeScript front end for browsing a [Beads](https://gastownhall.gith
 - **Search, filter, and sort** — free-text search and status / type / priority filter chips, a "ready only" toggle, and dependency-order / priority / recency sorting.
 - **Ready view** — surfaces Beads' core concept: open issues whose blocking dependencies are all closed.
 - **Enriched list** — ID, priority, type, owner, status, and last-updated columns.
-- **Dependency graph** — orbit layout of blocking and related edges.
+- **Dependency graph** — force-directed, draggable layout of blocking and related edges.
 - **Rich detail view** — blockers, blocks, parent/children, related links, comments, close reason, due/estimate, labels, and timestamps.
 - **Docs view** — `adr` / `prd` / `doc` items, plus a local-only classify override for ad-hoc tagging.
 

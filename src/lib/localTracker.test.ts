@@ -75,4 +75,15 @@ describe("readIssuesFromDirectoryHandle", () => {
       'No Beads issues found in "empty". Expected .beads/issues.jsonl or issues.jsonl.',
     );
   });
+
+  it("reuses the parsed issue snapshot when the file has not changed", async () => {
+    const root = new FakeDirectoryHandle("project", {
+      "issues.jsonl": new FakeFileHandle(`${issue("root")}\n`),
+    });
+
+    const first = await readIssuesFromDirectoryHandle(root);
+    const second = await readIssuesFromDirectoryHandle(root);
+
+    expect(second.issues).toBe(first.issues);
+  });
 });
