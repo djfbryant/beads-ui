@@ -34,6 +34,7 @@ import {
 import type { Issue } from "./lib/issues";
 
 const GraphView = lazy(() => import("./components/GraphView"));
+const KanbanView = lazy(() => import("./components/KanbanView"));
 const MarkdownContent = lazy(() => import("./components/MarkdownContent"));
 
 function cx(...classes: Array<string | false | null | undefined>): string {
@@ -727,7 +728,12 @@ function IssueTable({
 // App
 // ---------------------------------------------------------------------------
 
-type Page = "list" | "graph" | "docs";
+type Page = "list" | "kanban" | "graph" | "docs";
+
+function initialPage(): Page {
+  const page = new URLSearchParams(window.location.search).get("page");
+  return page === "kanban" ? "kanban" : "list";
+}
 
 function isDoc(issue: Issue, overrides: Record<string, string>): boolean {
   const type = overrides[issue.id] ?? issue.issue_type ?? "";
@@ -762,7 +768,7 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const { overrides, setOverride, clearOverride } = useTypeOverrides();
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [page, setPage] = useState<Page>("list");
+  const [page, setPage] = useState<Page>(initialPage);
   const [showClosed, setShowClosed] = useState(false);
   const [filter, setFilter] = useState<FilterState>(emptyFilter);
   const [sort, setSort] = useState<SortKey>("smart");
@@ -802,6 +808,19 @@ export default function App() {
   }, [regularIssues, showClosed, filter, byId, relations, sort]);
 
   const closedCount = useMemo(() => regularIssues.filter((i) => i.status === "closed").length, [regularIssues]);
+
+  const navigatePage = (nextPage: Page) => {
+    setPage(nextPage);
+    const url = new URL(window.location.href);
+    if (nextPage === "kanban") {
+      url.searchParams.set("page", "kanban");
+      url.searchParams.delete("variant");
+    } else {
+      url.searchParams.delete("page");
+      url.searchParams.delete("variant");
+    }
+    window.history.replaceState({}, "", url);
+  };
 
   return (
     <main className="min-h-dvh">
@@ -883,13 +902,14 @@ export default function App() {
           </div>
         ) : null}
 
-        {page !== "docs" && regularIssues.length > 0 ? <OverviewBento issues={regularIssues} relations={relations} /> : null}
+        {page !== "docs" && page !== "kanban" && regularIssues.length > 0 ? <OverviewBento issues={regularIssues} relations={relations} /> : null}
 
         <nav className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline" aria-label="Views">
           <div className="flex gap-1">
             {(
               [
                 ["list", "List"],
+                ["kanban", "Kanban"],
                 ["graph", "Graph"],
                 ["docs", `Docs${docIssues.length > 0 ? ` (${docIssues.length})` : ""}`],
               ] as Array<[Page, string]>
@@ -897,7 +917,7 @@ export default function App() {
               <button
                 key={key}
                 type="button"
-                onClick={() => setPage(key)}
+                onClick={() => navigatePage(key)}
                 className={cx(
                   "-mb-px border-b-2 px-3 py-2.5 text-sm font-medium transition-colors duration-150",
                   page === key ? "border-accent text-ink" : "border-transparent text-muted hover:text-ink",
@@ -944,6 +964,31 @@ export default function App() {
               <IssueTable issues={visibleIssues} byId={byId} relations={relations} onSelect={selectIssue} />
             )}
           </>
+        ) : page === "kanban" ? (
+          loading ? (
+            <div className="flex items-center gap-2 rounded-bento border border-hairline p-6 text-sm text-muted">
+              <LoaderCircle size={18} className="animate-spin" />
+              Loading Kanban board
+            </div>
+          ) : regularIssues.length === 0 ? (
+            <div className="rounded-bento border border-hairline p-6 text-sm text-muted">No issues to arrange.</div>
+          ) : (
+            <Suspense
+              fallback={
+                <div className="flex items-center gap-2 rounded-bento border border-hairline p-6 text-sm text-muted">
+                  <LoaderCircle size={18} className="animate-spin" />
+                  Loading Kanban board
+                </div>
+              }
+            >
+              <KanbanView
+                issues={regularIssues}
+                byId={byId}
+                relations={relations}
+                onIssueSelect={selectIssue}
+              />
+            </Suspense>
+          )
         ) : page === "graph" ? (
           !loading && regularIssues.length > 0 ? (
             <Suspense
@@ -1029,12 +1074,12 @@ export default function App() {
           onClassify={(type) => {
             setOverride(selected.id, type);
             setSelectedId(null);
-            setPage("docs");
+            navigatePage("docs");
           }}
           onRemoveClassification={() => {
             clearOverride(selected.id);
             setSelectedId(null);
-            setPage("list");
+            navigatePage("list");
           }}
           onClose={() => setSelectedId(null)}
         />
