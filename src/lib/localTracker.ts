@@ -17,8 +17,10 @@ interface FileHandleLike {
 
 export interface DirectoryHandleLike {
   name: string;
+  kind?: "directory";
   getDirectoryHandle(name: string): Promise<DirectoryHandleLike>;
   getFileHandle(name: string): Promise<FileHandleLike>;
+  values?: () => AsyncIterableIterator<{ kind: "directory" | "file"; name: string }>;
   queryPermission?: (descriptor?: { mode: "read" }) => Promise<PermissionState>;
   requestPermission?: (descriptor?: { mode: "read" }) => Promise<PermissionState>;
 }
@@ -28,6 +30,12 @@ export interface LocalReadResult {
   path: string;
   issues: Issue[];
   revision: string;
+}
+
+export interface WorkspaceDirectory {
+  name: string;
+  hasBeads: boolean;
+  lastChanged?: string;
 }
 
 interface ReadOptions {
@@ -47,6 +55,51 @@ function textRevision(text: string): string {
 
 function isNotFound(error: unknown): boolean {
   return error instanceof DOMException && error.name === "NotFoundError";
+}
+
+async function trackerMetadata(root: DirectoryHandleLike): Promise<Pick<WorkspaceDirectory, "hasBeads" | "lastChanged">> {
+  try {
+    const beads = await root.getDirectoryHandle(".beads");
+    const handle = await beads.getFileHandle("issues.jsonl");
+    const file = await handle.getFile();
+    return {
+      hasBeads: true,
+      ...(typeof file.lastModified === "number"
+        ? { lastChanged: new Date(file.lastModified).toISOString() }
+        : {}),
+    };
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
+
+  try {
+    const handle = await root.getFileHandle("issues.jsonl");
+    const file = await handle.getFile();
+    return {
+      hasBeads: true,
+      ...(typeof file.lastModified === "number"
+        ? { lastChanged: new Date(file.lastModified).toISOString() }
+        : {}),
+    };
+  } catch (error) {
+    if (isNotFound(error)) return { hasBeads: false };
+    throw error;
+  }
+}
+
+/** Discover immediate child folders from a native File System Access handle. */
+export async function listDirectoryHandleProjects(root: DirectoryHandleLike): Promise<WorkspaceDirectory[]> {
+  if (!root.values) {
+    throw new Error("This browser cannot list folders from the selected workspace.");
+  }
+
+  const projects: WorkspaceDirectory[] = [];
+  for await (const entry of root.values()) {
+    if (entry.kind !== "directory" || entry.name.startsWith(".")) continue;
+    const handle = await root.getDirectoryHandle(entry.name);
+    projects.push({ name: entry.name, ...await trackerMetadata(handle) });
+  }
+  return projects.sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
 }
 
 async function tryReadIssuesFile(
@@ -107,14 +160,55 @@ export async function readIssuesFromDirectoryHandle(
   throw new Error(`No Beads issues found in "${root.name}". Expected .beads/issues.jsonl or issues.jsonl.`);
 }
 
-export async function readIssuesFromSelectedFiles(files: Iterable<SelectedFileLike>): Promise<LocalReadResult> {
+export function listSelectedFileProjects(files: Iterable<SelectedFileLike>): WorkspaceDirectory[] {
+  const selected = Array.from(files);
+  const projects = new Map<string, boolean>();
+  for (const file of selected) {
+    const segments = (file.webkitRelativePath || file.name).split("/").filter(Boolean);
+    if (segments.length < 3) continue;
+    const project = segments[1];
+    const isTracker =
+      (segments.length === 4 && segments[2] === ".beads" && segments[3] === "issues.jsonl") ||
+      (segments.length === 3 && segments[2] === "issues.jsonl");
+    const current = projects.get(project);
+    projects.set(project, (current ?? false) || isTracker);
+  }
+  return [...projects].map(([name, hasBeads]) => {
+    const issuesFile = selected.find((file) => {
+      const segments = (file.webkitRelativePath || file.name).split("/").filter(Boolean);
+      return segments[1] === name && (
+        (segments.length === 4 && segments[2] === ".beads" && segments[3] === "issues.jsonl") ||
+        (segments.length === 3 && segments[2] === "issues.jsonl")
+      );
+    });
+    return {
+      name,
+      hasBeads,
+      ...(typeof issuesFile?.lastModified === "number"
+        ? { lastChanged: new Date(issuesFile.lastModified).toISOString() }
+        : {}),
+    };
+  })
+    .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
+}
+
+export async function readIssuesFromSelectedFiles(
+  files: Iterable<SelectedFileLike>,
+  project?: string,
+): Promise<LocalReadResult> {
   const selected = Array.from(files);
   const issuesFile = selected.find((file) => {
     const path = file.webkitRelativePath || file.name;
-    return path.endsWith("/.beads/issues.jsonl");
+    const segments = path.split("/");
+    return project
+      ? segments[1] === project && segments.slice(2).join("/") === ".beads/issues.jsonl"
+      : path.endsWith("/.beads/issues.jsonl");
   }) ?? selected.find((file) => {
     const path = file.webkitRelativePath || file.name;
-    return path === "issues.jsonl" || /^[^/]+\/issues\.jsonl$/.test(path);
+    const segments = path.split("/");
+    return project
+      ? segments[1] === project && segments.slice(2).join("/") === "issues.jsonl"
+      : path === "issues.jsonl" || /^[^/]+\/issues\.jsonl$/.test(path);
   });
 
   if (!issuesFile) {
@@ -122,7 +216,8 @@ export async function readIssuesFromSelectedFiles(files: Iterable<SelectedFileLi
   }
 
   const relativePath = issuesFile.webkitRelativePath || issuesFile.name;
-  const dir = relativePath.includes("/") ? relativePath.split("/")[0] : "Selected folder";
+  const segments = relativePath.split("/");
+  const dir = project ? segments.slice(0, 2).join("/") : (segments[0] || "Selected folder");
   const text = await issuesFile.text();
   return {
     dir,

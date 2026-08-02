@@ -1,8 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it, expect } from "vitest";
-import { readIssuesFromDir, resolveJsonlPath } from "./beadsReader";
+import {
+  listTrackerDirectories,
+  readIssuesFromDir,
+  resolveJsonlPath,
+  resolveTrackerDirectory,
+} from "./beadsReader";
 
 const temporaryDirs: string[] = [];
 
@@ -47,5 +52,24 @@ describe("resolveJsonlPath", () => {
     const changed = readIssuesFromDir(dir);
     expect(changed).not.toBe(first);
     expect(changed.issues.map((issue) => issue.id)).toEqual(["bd-1", "bd-2"]);
+  });
+});
+
+describe("workspace discovery", () => {
+  it("lists immediate folders and marks only Beads trackers as navigable", () => {
+    const root = mkdtempSync(join(tmpdir(), "beads-ui-workspace-"));
+    temporaryDirs.push(root);
+    mkdirSync(join(root, "alpha", ".beads"), { recursive: true });
+    writeFileSync(join(root, "alpha", ".beads", "issues.jsonl"), "");
+    mkdirSync(join(root, "notes"));
+    mkdirSync(join(root, ".hidden"));
+
+    expect(listTrackerDirectories(root)).toEqual([
+      { name: "alpha", hasBeads: true, lastChanged: expect.any(String) },
+      { name: "notes", hasBeads: false },
+    ]);
+    expect(resolveTrackerDirectory(root, "alpha")).toBe(join(root, "alpha"));
+    expect(resolveTrackerDirectory(root, "notes")).toBeNull();
+    expect(resolveTrackerDirectory(root, "../alpha")).toBeNull();
   });
 });

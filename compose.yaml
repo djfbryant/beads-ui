@@ -4,6 +4,6 @@ services:
     ports:
       - "4178:4173"
     environment:
-      BEADS_DIR: /data/beads
+      BEADS_ROOT: /data/workspace
     volumes:
-      - ../beads:/data/beads:ro
+      - ..:/data/workspace:ro

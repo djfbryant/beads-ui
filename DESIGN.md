@@ -384,3 +384,65 @@ values declared above. Theme the colors against your system's hairline tone.
   .cell { min-height: 0; padding: 24px; }
 }
 ```
+
+## Workspace Mailbox
+
+The top-level workspace uses a split-mailbox layout chosen from the July 2026 overview prototype:
+
+- The project list is ordered by the latest change to each tracker’s issue file.
+- Selecting a tracker updates a focused preview; opening it is a separate, explicit action.
+- The newest three trackers carry stronger activity dots for quick scanning.
+- Folders without Beads remain visible under **Needs setup**, but are not interactive.
+- The overview is a fixed-height application shell: the page itself does not scroll as
+  projects are added, while the activity column provides the single bounded scroll area.
+- On smaller screens the workspace summary and selected-project action compress into
+  top and bottom bars so the activity list keeps the remaining screen height.
+
+### Layout contract exception: the workspace shell
+
+A tracker is a document and holds the pattern's `1280px` content max-width. The
+workspace overview is not a document — it is a three-pane application shell, and
+capping it at `1280px` stranded roughly a third of a desktop display as margin.
+The shell therefore widens to `1600px`; the pattern's typographic measure is still
+respected inside it, because the reading pane caps its own prose rather than
+letting text run the width of the column.
+
+This is the only place the content max-width is exceeded. Everything else — colour,
+type, radius, hairline, one primary CTA — is unchanged.
+
+### Reading pane
+
+The pane on the right is the body of the message, so it is composed top-down as a
+document: status line, then eyebrow, project name, metadata, primary action, then a
+ruled body region. It is deliberately not a hero panel — pushing the title to the
+top of the column and the action to the bottom left a large void between them.
+
+The layout resolves in three steps rather than two, because desktop windows narrower
+than `1024px` were previously being served the phone shell:
+
+| Width | Shape |
+|-------|-------|
+| `< 768px` | Stacked: workspace bar, activity list, compact action bar |
+| `768–1023px` | Split: full-width workspace bar above activity list + reading pane |
+| `>= 1024px` | Three panes: mailbox rail, activity list, reading pane |
+
+### Activity summary
+
+The reading pane's body answers "what was I working on here?". It is built by
+`lib/activitySummary`, which classifies each bead against a window and phrases a
+one-sentence headline over the resulting counts.
+
+- **The window is "since you last opened it".** Opening a tracker is the read
+  mark, stored per workspace-and-project in `localStorage`; merely previewing a
+  project in the activity list is not. On a project you have never opened, the
+  window falls back to the last seven days.
+- **The summary is deterministic.** Everything comes from the timestamps `bd`
+  already writes into `issues.jsonl`, so it costs nothing, needs no network, and
+  works offline and in the container. A generated summary can later sit on top of
+  the same classified changes, but the pane never depends on a model being there.
+- **Precedence is closed → started → created → updated.** A bead created *and*
+  picked up in the window reports as started, because what you are working on is
+  the more useful memory than what is new.
+- **Closed reads as an achievement.** Change rows tone `closed` with the grass
+  accent rather than the desaturated tone the issue table gives settled rows —
+  these are events, not states.

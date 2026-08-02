@@ -3,7 +3,7 @@
  * The pure `resolveJsonlPath` is unit-tested; `readIssuesFromDir` wires it to
  * the filesystem for the Vite dev-server plugin.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseIssuesJsonl, sortIssues, type Issue } from "../lib/issues";
 
@@ -38,6 +38,33 @@ interface CacheEntry {
 }
 
 const cache = new Map<string, CacheEntry>();
+
+export interface TrackerDirectory {
+  name: string;
+  hasBeads: boolean;
+  lastChanged?: string;
+}
+
+/** List the visible, immediate child folders of a workspace root. */
+export function listTrackerDirectories(root: string): TrackerDirectory[] {
+  return readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .map((entry) => {
+      const path = resolveJsonlPath(join(root, entry.name), existsSync);
+      return {
+        name: entry.name,
+        hasBeads: path !== null,
+        ...(path ? { lastChanged: statSync(path).mtime.toISOString() } : {}),
+      };
+    })
+    .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
+}
+
+/** Resolve a user-selected immediate child without allowing path traversal. */
+export function resolveTrackerDirectory(root: string, name: string): string | null {
+  const entry = listTrackerDirectories(root).find((candidate) => candidate.name === name && candidate.hasBeads);
+  return entry ? join(root, entry.name) : null;
+}
 
 /** Locate and read the tracker's issues, sorted for display. */
 export function readIssuesFromDir(dir: string): ReadResult {

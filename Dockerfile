@@ -9,7 +9,7 @@ RUN npm run build
 
 FROM node:22-alpine AS runtime
 WORKDIR /app
-ENV BEADS_DIR=/data/beads
+ENV BEADS_ROOT=/data/workspace
 COPY package.json package-lock.json ./
 RUN npm ci
 ENV NODE_ENV=production

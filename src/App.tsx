@@ -1,15 +1,21 @@
-import { lazy, Suspense, useCallback, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   AlertCircle,
+  ArrowLeft,
   ArrowDownUp,
+  ArrowUpRight,
   CalendarClock,
+  Check,
   CircleDot,
   Clock,
   FileText,
   FolderOpen,
   GitBranch,
+  Inbox,
   Layers,
   LoaderCircle,
+  MailOpen,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -19,7 +25,9 @@ import {
   X,
 } from "lucide-react";
 import { useIssues } from "./hooks/useIssues";
+import { useLastVisited, visitKey } from "./hooks/useLastVisited";
 import { useTypeOverrides } from "./hooks/useTypeOverrides";
+import { summarizeActivity, type ActivityChange, type ChangeKind } from "./lib/activitySummary";
 import {
   applySort,
   buildRelations,
@@ -32,6 +40,7 @@ import {
   type SortKey,
 } from "./lib/derive";
 import type { Issue } from "./lib/issues";
+import type { WorkspaceDirectory } from "./lib/localTracker";
 
 const GraphView = lazy(() => import("./components/GraphView"));
 const KanbanView = lazy(() => import("./components/KanbanView"));
@@ -730,6 +739,343 @@ function IssueTable({
 
 type Page = "list" | "kanban" | "graph" | "docs";
 
+/**
+ * These are events, not states, so `closed` reads as an achievement rather than
+ * the desaturated tone the issue table gives settled rows.
+ */
+const CHANGE_TONE: Record<ChangeKind, { label: string; text: string }> = {
+  closed: { label: "Closed", text: "text-grass" },
+  started: { label: "Started", text: "text-teal" },
+  created: { label: "New", text: "text-accent" },
+  updated: { label: "Updated", text: "text-muted" },
+};
+
+/** Enough to recall the session; more than this and it stops being a summary. */
+const MAX_SUMMARY_CHANGES = 6;
+
+function ChangeRow({ change }: { change: ActivityChange }) {
+  const tone = CHANGE_TONE[change.kind];
+  return (
+    <li className="flex items-baseline gap-3 border-b border-hairline/60 py-2 last:border-b-0">
+      <span className={cx("w-14 shrink-0 font-mono text-[0.625rem] font-semibold uppercase tracking-wider", tone.text)}>
+        {tone.label}
+      </span>
+      <span className="min-w-0 flex-1 truncate text-sm text-ink" title={change.issue.title}>
+        {change.issue.title}
+      </span>
+      <span className="shrink-0 font-mono text-[0.625rem] text-muted">{formatRelative(change.at)}</span>
+    </li>
+  );
+}
+
+/**
+ * The body of the message: what moved in this tracker since it was last opened.
+ * Derived entirely from the timestamps in the tracker itself — see
+ * `lib/activitySummary` for why this stays deterministic.
+ */
+function ProjectSummary({
+  issues,
+  lastVisited,
+  loading,
+  error,
+}: {
+  issues: Issue[] | null;
+  lastVisited: string | null;
+  loading: boolean;
+  error: string | null;
+}) {
+  const summary = useMemo(
+    () => (issues ? summarizeActivity(issues, lastVisited) : null),
+    [issues, lastVisited],
+  );
+
+  return (
+    <div className="mt-8 hidden border-t border-hairline pt-6 md:block">
+      <p className="eyebrow mb-3">Summary</p>
+      {loading || !summary ? (
+        <p className="flex items-center gap-2 text-sm text-muted">
+          <LoaderCircle size={15} className="animate-spin" />
+          Reading recent activity
+        </p>
+      ) : error ? (
+        <p className="max-w-[60ch] text-sm leading-6 text-muted">{error}</p>
+      ) : (
+        <>
+          <p className="max-w-[60ch] text-sm leading-6 text-ink/90">{summary.headline}</p>
+          {summary.changes.length > 0 ? (
+            <>
+              <ul className="mt-4 max-w-[62ch]">
+                {summary.changes.slice(0, MAX_SUMMARY_CHANGES).map((change) => (
+                  <ChangeRow key={`${change.kind}:${change.issue.id}`} change={change} />
+                ))}
+              </ul>
+              {summary.changes.length > MAX_SUMMARY_CHANGES ? (
+                <p className="mt-3 font-mono text-[0.625rem] uppercase tracking-wider text-muted">
+                  +{summary.changes.length - MAX_SUMMARY_CHANGES} more
+                </p>
+              ) : null}
+            </>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Loads the focused project's issues on demand, caching each peek for the session. */
+function useProjectPreview(
+  project: string | undefined,
+  load: (name: string) => Promise<Issue[]>,
+): { issues: Issue[] | null; loading: boolean; error: string | null } {
+  const cache = useRef(new Map<string, Issue[]>());
+  const [state, setState] = useState<{ issues: Issue[] | null; loading: boolean; error: string | null }>({
+    issues: null,
+    loading: Boolean(project),
+    error: null,
+  });
+
+  useEffect(() => {
+    if (!project) {
+      setState({ issues: null, loading: false, error: null });
+      return undefined;
+    }
+
+    const cached = cache.current.get(project);
+    if (cached) {
+      setState({ issues: cached, loading: false, error: null });
+      return undefined;
+    }
+
+    let cancelled = false;
+    setState({ issues: null, loading: true, error: null });
+    void (async () => {
+      try {
+        const issues = await load(project);
+        if (cancelled) return;
+        cache.current.set(project, issues);
+        setState({ issues, loading: false, error: null });
+      } catch (error) {
+        if (cancelled) return;
+        setState({ issues: null, loading: false, error: `Could not read this tracker: ${(error as Error).message}` });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [load, project]);
+
+  return state;
+}
+
+function WorkspaceBrowser({
+  projects,
+  loading,
+  workspaceName,
+  workspacePath,
+  lastVisited,
+  loadProjectIssues,
+  onSelect,
+}: {
+  projects: WorkspaceDirectory[];
+  loading: boolean;
+  workspaceName: string;
+  workspacePath: string;
+  /** Last-opened timestamp per project name, or undefined if never opened. */
+  lastVisited: (project: string) => string | undefined;
+  loadProjectIssues: (name: string) => Promise<Issue[]>;
+  onSelect: (name: string) => void;
+}) {
+  const trackers = useMemo(
+    () => projects
+      .filter((project) => project.hasBeads)
+      .sort((left, right) => {
+        const leftTime = left.lastChanged ? new Date(left.lastChanged).getTime() : 0;
+        const rightTime = right.lastChanged ? new Date(right.lastChanged).getTime() : 0;
+        return rightTime - leftTime || left.name.localeCompare(right.name);
+      }),
+    [projects],
+  );
+  const untracked = useMemo(
+    () => projects
+      .filter((project) => !project.hasBeads)
+      .sort((left, right) => left.name.localeCompare(right.name)),
+    [projects],
+  );
+  const [focusedName, setFocusedName] = useState(() => trackers[0]?.name ?? "");
+  const focused = trackers.find((project) => project.name === focusedName) ?? trackers[0];
+  const preview = useProjectPreview(focused?.name, loadProjectIssues);
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 rounded-bento border border-hairline p-6 text-sm text-muted">
+        <LoaderCircle size={18} className="animate-spin" />
+        Scanning folders
+      </div>
+    );
+  }
+
+  if (projects.length === 0) {
+    return <div className="rounded-bento border border-hairline p-6 text-sm text-muted">No subdirectories found.</div>;
+  }
+
+  return (
+    <section
+      className="min-h-0 flex-1 overflow-hidden rounded-bento border border-hairline bg-surface shadow-[0_2px_12px_rgba(26,29,36,0.05)]"
+      aria-label="Project mailbox"
+    >
+      {/*
+        Three shapes, one grid. A phone stacks bar / list / action. A laptop-width
+        window splits list and reading pane under a full-width bar — desktop windows
+        below 1024px were previously getting the phone shell. Only the widest
+        windows earn the dedicated mailbox rail.
+      */}
+      <div className="grid h-full min-h-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)_auto] md:grid-cols-[minmax(15rem,20rem)_minmax(0,1fr)] md:grid-rows-[auto_minmax(0,1fr)] lg:grid-cols-[11.5rem_minmax(16rem,19rem)_minmax(0,1fr)] lg:grid-rows-1">
+        <aside className="flex items-center justify-between gap-4 border-b border-hairline bg-ink p-4 text-surface md:col-span-2 lg:col-span-1 lg:block lg:border-b-0 lg:border-r lg:border-surface/10 lg:p-5">
+          <div className="flex items-center gap-2 font-semibold">
+            <Inbox size={17} className="text-amber" />
+            <span className="min-w-0 truncate">{workspaceName}</span>
+          </div>
+          <nav className="flex shrink-0 items-center gap-1 text-xs lg:mt-8 lg:block lg:space-y-1 lg:text-sm" aria-label="Project mailboxes">
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-surface/10 px-2.5 py-2 lg:px-3 lg:py-2.5">
+              <span className="flex items-center gap-2"><MailOpen size={14} /> Recent</span>
+              <span className="font-mono text-xs text-surface/60">{trackers.length}</span>
+            </div>
+            <div className="hidden items-center justify-between px-3 py-2.5 text-surface/55 sm:flex">
+              <span className="flex items-center gap-2"><Archive size={14} /> <span className="hidden md:inline">Needs setup</span></span>
+              <span className="font-mono text-xs">{untracked.length}</span>
+            </div>
+          </nav>
+          <p className="mt-10 hidden break-all font-mono text-[0.625rem] leading-5 text-surface/35 lg:block">{workspacePath}</p>
+        </aside>
+
+        <div className="flex min-h-0 flex-col border-b border-hairline md:border-b-0 md:border-r">
+          <header className="shrink-0 border-b border-hairline px-4 py-3 lg:py-4">
+            <p className="eyebrow mb-1">Recent</p>
+            <h2 className="font-semibold text-ink">Project activity</h2>
+          </header>
+          <div className="min-h-0 overflow-y-auto overscroll-contain">
+            <div className="divide-y divide-hairline">
+              {trackers.map((project, index) => {
+                const active = project.name === focused?.name;
+                return (
+                  <button
+                    key={project.name}
+                    type="button"
+                    onClick={() => setFocusedName(project.name)}
+                    className={cx(
+                      "grid w-full grid-cols-[auto_minmax(0,1fr)] gap-3 px-4 py-3 text-left lg:py-3.5",
+                      active ? "bg-accent/[0.07]" : "hover:bg-ink/[0.025]",
+                    )}
+                    aria-label={`Preview ${project.name}`}
+                    aria-pressed={active}
+                  >
+                    <span
+                      className={index < 3 ? "mt-1.5 h-2 w-2 rounded-full bg-accent" : "mt-1.5 h-2 w-2 rounded-full border border-muted/50"}
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-semibold text-ink">{project.name}</span>
+                      {/* Preview line: the time belongs beside its label, not stranded
+                          at the far edge of a wide row. */}
+                      <span className="mt-1 flex items-center gap-1.5 text-xs text-muted">
+                        <span className="truncate">Tracker changed</span>
+                        <span aria-hidden="true" className="shrink-0 text-muted/50">·</span>
+                        <span className="shrink-0 font-mono text-[0.625rem]">
+                          {project.lastChanged ? formatRelative(project.lastChanged) : "Unknown"}
+                        </span>
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {untracked.length > 0 ? (
+              <>
+                <div className="border-y border-hairline bg-ink/[0.025] px-4 py-2 font-mono text-[0.625rem] font-semibold uppercase tracking-wider text-muted">
+                  Needs setup
+                </div>
+                <div className="divide-y divide-hairline">
+                  {untracked.map((project) => (
+                    <div
+                      key={project.name}
+                      className="flex items-center gap-3 px-4 py-3 text-muted"
+                      aria-label={`${project.name} does not have Beads initialized`}
+                    >
+                      <Archive size={13} className="shrink-0 text-muted/45" />
+                      <span className="min-w-0 truncate text-sm">{project.name}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        {/*
+          The reading pane is the body of the message, so it reads top-down as a
+          document: header block, then body. It is not a hero panel — spreading a
+          title and a button to opposite ends of the column left a void between them.
+        */}
+        <div className="flex min-h-0 overflow-hidden border-t border-hairline p-4 md:flex-col md:overflow-y-auto md:border-t-0 md:p-6 lg:p-8">
+          {focused ? (
+            <div className="flex min-w-0 flex-1 items-center gap-4 md:block md:max-w-2xl">
+              <div className="hidden items-center justify-between gap-4 md:flex">
+                <span className="grid h-11 w-11 place-items-center rounded-xl bg-accent/10 text-accent">
+                  <FolderOpen size={20} />
+                </span>
+                <span className="flex items-center gap-1.5 text-xs text-grass">
+                  <Check size={12} /> Beads ready
+                </span>
+              </div>
+
+              <div className="min-w-0 flex-1 md:mt-7">
+                <p className="eyebrow mb-2 hidden md:block">Selected project</p>
+                <h3 className="truncate text-base font-semibold leading-tight tracking-[-0.02em] text-ink md:text-2xl md:tracking-[-0.03em] lg:text-3xl">
+                  {focused.name}
+                </h3>
+                <div className="mt-1 flex items-center gap-2 text-xs text-muted md:mt-3 md:text-sm">
+                  <Clock size={14} className="shrink-0" />
+                  <span className="truncate">
+                    {focused.lastChanged
+                      ? `Last tracker change ${formatRelative(focused.lastChanged)}`
+                      : "Tracker activity time unavailable"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="shrink-0 md:mt-6">
+                <button
+                  type="button"
+                  onClick={() => onSelect(focused.name)}
+                  className="inline-flex items-center gap-2 rounded-md bg-accent px-4 py-2.5 text-sm font-semibold text-surface hover:opacity-90"
+                  aria-label={`Open ${focused.name}`}
+                >
+                  <span className="hidden sm:inline">Open tracker</span>
+                  <span className="sm:hidden">Open</span>
+                  <ArrowUpRight size={15} />
+                </button>
+              </div>
+
+              <ProjectSummary
+                issues={preview.issues}
+                lastVisited={lastVisited(focused.name) ?? null}
+                loading={preview.loading}
+                error={preview.error}
+              />
+            </div>
+          ) : (
+            <div className="m-auto text-center text-sm text-muted">
+              No Beads trackers are available in this workspace yet.
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function initialPage(): Page {
   const page = new URLSearchParams(window.location.search).get("page");
   return page === "kanban" ? "kanban" : "list";
@@ -751,6 +1097,9 @@ const emptyFilter: FilterState = {
 export default function App() {
   const {
     issues,
+    root,
+    projects,
+    selectedProject,
     dir,
     path,
     error,
@@ -762,11 +1111,15 @@ export default function App() {
     usesNativeDirectoryPicker,
     selectLocalFolder,
     selectLocalFiles,
+    selectProject,
+    previewProject,
+    browseRoot,
     useServerFolder,
     refresh,
   } = useIssues();
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const { overrides, setOverride, clearOverride } = useTypeOverrides();
+  const { visits, markVisited } = useLastVisited();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [page, setPage] = useState<Page>(initialPage);
   const [showClosed, setShowClosed] = useState(false);
@@ -823,34 +1176,63 @@ export default function App() {
   };
 
   return (
-    <main className="min-h-dvh">
-      <div className="mx-auto flex min-h-dvh w-full max-w-[1280px] flex-col gap-6 px-5 py-10 sm:px-8 lg:px-20">
-        <header className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
+    <main className={cx("min-h-dvh", !selectedProject && "h-dvh overflow-hidden")}>
+      <div
+        className={cx(
+          "mx-auto flex w-full flex-col",
+          // A tracker is a document and holds the 1280px content contract. The
+          // workspace is a three-pane application shell, so it gets more of the
+          // screen rather than stranding a third of a desktop as margin.
+          selectedProject
+            ? "max-w-[1280px] min-h-dvh gap-6 px-5 py-10 sm:px-8 lg:px-20"
+            : "max-w-[1600px] h-dvh gap-4 overflow-hidden px-4 py-4 sm:px-6 sm:py-5 lg:px-12 lg:py-6",
+        )}
+      >
+        <header className="flex shrink-0 flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-5">
           <div className="min-w-0">
             <p className="eyebrow mb-2 flex items-center gap-1.5">
-              <CircleDot size={13} /> Beads Tracker · {source === "local" ? "Local folder" : "Configured folder"}
+              <CircleDot size={13} /> Beads {selectedProject ? "Tracker" : "Workspace"} · {source === "local" ? "Local folder" : "Configured folder"}
             </p>
+            {selectedProject ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedId(null);
+                  void browseRoot();
+                }}
+                className="mb-3 inline-flex items-center gap-1.5 text-sm text-muted hover:text-ink"
+              >
+                <ArrowLeft size={15} />
+                All projects
+              </button>
+            ) : null}
             <h1 className="flex min-w-0 items-center gap-3 text-[clamp(1.75rem,3.2vw,2.5rem)] font-semibold leading-[1.08] tracking-[-0.025em] text-ink">
               <FolderOpen size={26} className="shrink-0 text-accent" />
-              <span className="truncate">{projectName ?? "No tracker selected"}</span>
+              <span className="truncate">{projectName ?? "No workspace selected"}</span>
             </h1>
             <p className="mt-2 truncate font-mono text-xs text-muted" title={path ?? dir ?? undefined}>
-              {path ?? dir ?? "Choose a folder to get started"}
+              {path ?? dir ?? root ?? "Choose a workspace to get started"}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            <span className={cx("inline-flex items-center gap-1.5 text-xs", live ? "text-accent" : "text-muted")}>
-              <Radio size={13} />
-              {live ? "Live" : "Connecting"}
-            </span>
-            <span className="font-mono text-xs text-muted">{issues.length} items</span>
+            {selectedProject ? (
+              <>
+                <span className={cx("inline-flex items-center gap-1.5 text-xs", live ? "text-accent" : "text-muted")}>
+                  <Radio size={13} />
+                  {live ? "Live" : "Connecting"}
+                </span>
+                <span className="font-mono text-xs text-muted">{issues.length} items</span>
+              </>
+            ) : (
+              <span className="font-mono text-xs text-muted">{projects.length} folders</span>
+            )}
             <button
               type="button"
               onClick={() => void refresh()}
               disabled={loading || refreshing}
               className="grid h-8 w-8 place-items-center rounded-md border border-hairline text-muted hover:text-ink disabled:cursor-wait disabled:opacity-60"
-              aria-label={refreshing ? "Refreshing issues" : "Refresh issues"}
-              title={refreshing ? "Refreshing issues" : "Refresh issues"}
+              aria-label={refreshing ? "Refreshing" : selectedProject ? "Refresh issues" : "Rescan folders"}
+              title={refreshing ? "Refreshing" : selectedProject ? "Refresh issues" : "Rescan folders"}
             >
               <RefreshCw size={14} className={loading || refreshing ? "animate-spin" : undefined} />
             </button>
@@ -859,10 +1241,10 @@ export default function App() {
                 type="button"
                 onClick={useServerFolder}
                 className="inline-flex items-center gap-1.5 text-xs text-muted underline decoration-hairline underline-offset-4 hover:text-ink"
-                title="Stop using the selected local folder and switch back to the configured tracker"
+                title="Stop using the selected local workspace and switch back to the configured workspace"
               >
                 <RotateCcw size={13} />
-                Use configured folder
+                Use configured workspace
               </button>
             ) : null}
             <button
@@ -875,7 +1257,7 @@ export default function App() {
               className="inline-flex items-center gap-2 rounded-md bg-accent px-4 py-2.5 text-sm font-semibold text-surface transition-opacity duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FolderOpen size={15} />
-              Change folder
+              Change workspace
             </button>
             <input
               ref={folderInputRef}
@@ -896,12 +1278,30 @@ export default function App() {
           <div className="flex items-start gap-3 rounded-bento border border-hairline p-5 text-sm text-ink">
             <AlertCircle size={18} className="mt-0.5 shrink-0 text-accent" />
             <div>
-              <div className="font-medium">{source === "local" ? "Selected folder is not a Beads tracker" : "Unable to read tracker"}</div>
+              <div className="font-medium">{selectedProject ? "Unable to read tracker" : "Unable to browse workspace"}</div>
               <div className="mt-1 text-muted">{error}</div>
             </div>
           </div>
         ) : null}
 
+        {!selectedProject ? (
+          <WorkspaceBrowser
+            projects={projects}
+            loading={loading}
+            workspaceName={folderName(root) ?? "Workspace"}
+            workspacePath={root ?? dir ?? "Selected workspace"}
+            lastVisited={(name) => visits[visitKey(root, name)]}
+            loadProjectIssues={previewProject}
+            onSelect={(name) => {
+              setSelectedId(null);
+              // Opening the tracker is the "read" mark — the next summary
+              // measures from here. Previewing in the list deliberately is not.
+              markVisited(visitKey(root, name));
+              void selectProject(name);
+            }}
+          />
+        ) : (
+          <>
         {page !== "docs" && page !== "kanban" && regularIssues.length > 0 ? <OverviewBento issues={regularIssues} relations={relations} /> : null}
 
         <nav className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline" aria-label="Views">
@@ -1055,10 +1455,12 @@ export default function App() {
             )}
           </div>
         )}
+          </>
+        )}
 
-        <footer className="mt-auto flex items-center gap-2 pt-4 text-xs text-muted">
+        <footer className="mt-auto flex shrink-0 items-center gap-2 text-xs text-muted">
           <FileText size={13} />
-          <span>Read-only view · sourced from {source === "local" ? "a local folder" : "the configured tracker"}.</span>
+          <span>Read-only view · sourced from {source === "local" ? "a local workspace" : "the configured workspace"}.</span>
         </footer>
       </div>
 

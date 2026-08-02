@@ -4,16 +4,23 @@ import tailwindcss from "@tailwindcss/vite";
 import { existsSync, watchFile, unwatchFile } from "node:fs";
 import { resolve } from "node:path";
 import type { ServerResponse } from "node:http";
-import { readIssuesFromDir, resolveJsonlPath } from "./src/server/beadsReader";
+import {
+  listTrackerDirectories,
+  readIssuesFromDir,
+  resolveJsonlPath,
+  resolveTrackerDirectory,
+} from "./src/server/beadsReader";
 
 /**
- * The Beads tracker folder to read. Point the UI at any folder containing a
- * Beads tracker:  BEADS_DIR=/path/to/project npm run dev
- * Defaults to the sibling `beads` repo so the POC runs out of the box.
+ * The top-level folder whose immediate children may contain Beads trackers.
+ * For example: BEADS_ROOT=/work/just-vibes npm run dev. BEADS_DIR remains an
+ * alias for existing installations.
  */
-const BEADS_DIR = process.env.BEADS_DIR
-  ? resolve(process.env.BEADS_DIR)
-  : resolve(__dirname, "..", "beads");
+const BEADS_ROOT = process.env.BEADS_ROOT
+  ? resolve(process.env.BEADS_ROOT)
+  : process.env.BEADS_DIR
+    ? resolve(process.env.BEADS_DIR)
+    : resolve(__dirname, "..");
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.statusCode = status;
@@ -23,13 +30,28 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 /**
  * Dev-server plugin exposing the tracker over HTTP:
- *   GET /api/issues  -> { dir, path, issues } | { dir, error }
- *   GET /api/stream  -> Server-Sent Events; emits "update" when the file changes
+ *   GET /api/projects          -> { root, projects }
+ *   GET /api/issues?project=x  -> { root, dir, path, issues }
+ *   GET /api/stream?project=x  -> SSE updates for the selected tracker
  */
 function configureBeadsApi(server: ViteDevServer | PreviewServer): void {
+  server.middlewares.use("/api/projects", (_req, res) => {
+    try {
+      sendJson(res, 200, { root: BEADS_ROOT, projects: listTrackerDirectories(BEADS_ROOT) });
+    } catch (err) {
+      sendJson(res, 200, { root: BEADS_ROOT, projects: [], error: (err as Error).message });
+    }
+  });
+
   server.middlewares.use("/api/issues", (req, res) => {
     try {
-      const { path, issues, revision } = readIssuesFromDir(BEADS_DIR);
+      const project = new URL(req.url ?? "", "http://localhost").searchParams.get("project") ?? "";
+      const projectDir = resolveTrackerDirectory(BEADS_ROOT, project);
+      if (!projectDir) {
+        sendJson(res, 400, { root: BEADS_ROOT, error: `Unknown or unavailable Beads project: ${project}` });
+        return;
+      }
+      const { path, issues, revision } = readIssuesFromDir(projectDir);
       const etag = `"${revision}"`;
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("ETag", etag);
@@ -38,21 +60,27 @@ function configureBeadsApi(server: ViteDevServer | PreviewServer): void {
         res.end();
         return;
       }
-      sendJson(res, 200, { dir: BEADS_DIR, path, issues });
+      sendJson(res, 200, { root: BEADS_ROOT, dir: projectDir, project, path, issues });
     } catch (err) {
-      sendJson(res, 200, { dir: BEADS_DIR, error: (err as Error).message });
+      sendJson(res, 200, { root: BEADS_ROOT, error: (err as Error).message });
     }
   });
 
-  server.middlewares.use("/api/stream", (_req, res) => {
+  server.middlewares.use("/api/stream", (req, res) => {
+    const project = new URL(req.url ?? "", "http://localhost").searchParams.get("project") ?? "";
+    const projectDir = resolveTrackerDirectory(BEADS_ROOT, project);
+    if (!projectDir) {
+      sendJson(res, 400, { error: `Unknown or unavailable Beads project: ${project}` });
+      return;
+    }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
-    res.write(`event: connected\ndata: {"dir":${JSON.stringify(BEADS_DIR)}}\n\n`);
+    res.write(`event: connected\ndata: {"dir":${JSON.stringify(projectDir)}}\n\n`);
 
-    const path = resolveJsonlPath(BEADS_DIR, existsSync);
+    const path = resolveJsonlPath(projectDir, existsSync);
     const onChange = () => res.write(`event: update\ndata: {}\n\n`);
     if (path) watchFile(path, { interval: 500 }, onChange);
 

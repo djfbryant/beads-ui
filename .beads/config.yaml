@@ -66,3 +66,8 @@
 # - github.token    → use GITHUB_TOKEN env var instead
 
 sync.remote: "git+https://github.com/djfbryant/beads-ui.git"
+dolt:
+    shared-server: false
+export:
+    auto: true
+    path: issues.jsonl
